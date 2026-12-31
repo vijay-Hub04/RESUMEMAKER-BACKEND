@@ -15,6 +15,8 @@ function sanitizeMongoUrl(url) {
   return cleaned;
 }
 
+let retryTimer = null;
+
 async function connectionDB() {
   if (mongoose.connection.readyState === 1) {
     return mongoose.connection;
@@ -25,10 +27,15 @@ async function connectionDB() {
 
   if (!mongoose.connection._hasRegisteredListeners) {
     mongoose.connection.on("connected", () => {
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
       console.log(`✅ Successfully connected to MongoDB database: "${mongoose.connection.name}"`);
     });
     mongoose.connection.on("disconnected", () => {
       console.warn("⚠️ MongoDB connection disconnected.");
+      scheduleRetry();
     });
     mongoose.connection.on("error", (err) => {
       console.error("❌ MongoDB connection error:", err.message);
@@ -44,8 +51,8 @@ async function connectionDB() {
     return mongoose.connection;
   } catch (err) {
     console.error("❌ MongoDB connection error:", err.message);
-    // If auth failed and user has local default instance without auth, try local fallback
-    if (mongoUrl.includes("@")) {
+    // Only try local fallback when running against localhost/non-Atlas URIs
+    if (mongoUrl.includes("@") && !mongoUrl.includes("mongodb+srv://")) {
       try {
         console.log("⏳ Attempting connection with local unauthenticated fallback...");
         await mongoose.connect("mongodb://127.0.0.1:27017/resumemaker", {
@@ -58,9 +65,21 @@ async function connectionDB() {
       }
     }
     console.log(
-      "💡 Tip: Ensure MongoDB Atlas IP access includes 0.0.0.0/0 or local MongoDB service is active."
+      "💡 Tip: Ensure MongoDB Atlas cluster is active (not paused) and IP access includes 0.0.0.0/0. Retrying automatically..."
     );
+    scheduleRetry();
   }
+}
+
+function scheduleRetry() {
+  if (retryTimer) return;
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    if (mongoose.connection.readyState === 0) {
+      connectionDB().catch(() => {});
+    }
+  }, 15000);
+  if (typeof retryTimer.unref === "function") retryTimer.unref();
 }
 
 module.exports = connectionDB;

@@ -14,7 +14,131 @@ const KNOWN_SKILLS = [
 // In-memory cache for live web jobs (5 minutes TTL) to prevent rate limits
 let cachedLiveJobs = [];
 let cacheTimestamp = 0;
+const jsearchJobCache = new Map();
 const CACHE_TTL_MS = 5 * 60 * 1000;
+
+function fixMojibake(str) {
+  if (!str || typeof str !== "string") return "";
+  return str
+    .replace(/\u00e2\u20ac\u0153|\u00e2\u20ac\u009d/g, '"')
+    .replace(/\u00e2\u20ac\u2122|\u00e2\u20ac\u02dc/g, "'")
+    .replace(/\u00e2\u20ac\u201d/g, "—")
+    .replace(/\u00e2\u20ac\u201c/g, "–")
+    .replace(/\u00e2\u20ac\u00a2/g, "•")
+    .replace(/\u00e2\u20ac\u00a6/g, "...")
+    .replace(/\u00c2\u00ae/g, "®")
+    .replace(/\u00c2\u00a9/g, "©")
+    .replace(/\u00c2\u00a0/g, " ")
+    .replace(/\u00c2(?=[^a-zA-Z0-9]|$)/g, "")
+    .replace(/â€œ|â€\x9d/g, '"')
+    .replace(/â€™|â€˜/g, "'")
+    .replace(/â€”/g, "—")
+    .replace(/â€“/g, "–")
+    .replace(/â€¢/g, "•")
+    .replace(/â€¦/g, "...")
+    .replace(/Â®/g, "®")
+    .replace(/Â©/g, "©");
+}
+
+function decodeHtmlEntities(str) {
+  if (!str || typeof str !== "string") return "";
+  return str
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0*39;|&apos;/gi, "'")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(Number(dec)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/&amp;/gi, "&");
+}
+
+function cleanJobText(rawText) {
+  if (!rawText || typeof rawText !== "string") return "";
+  let text = fixMojibake(rawText);
+  // Decode entities once (handles &lt;p&gt; escaped HTML), strip tags, then decode any remaining entities
+  text = decodeHtmlEntities(text);
+  text = text.replace(/<style[^>]*>[\s\S]*?<\/style>/gi, " ");
+  text = text.replace(/<script[^>]*>[\s\S]*?<\/script>/gi, " ");
+  text = text.replace(/<[^>]+>/g, " ");
+  text = decodeHtmlEntities(text);
+  text = fixMojibake(text);
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function normalizeJobType(rawType, location = "", fallback = "Full-time") {
+  const locLower = String(location || "").toLowerCase();
+  if (locLower.includes("hybrid")) return "Hybrid";
+
+  let val = fallback;
+  if (Array.isArray(rawType)) {
+    const first = rawType.find((v) => typeof v === "string" && v.trim());
+    if (first) val = first.trim();
+  } else if (typeof rawType === "string" && rawType.trim()) {
+    val = rawType.trim();
+  }
+
+  const lower = val.toLowerCase().replace(/_/g, "-");
+  if (lower.includes("hybrid")) return "Hybrid";
+  if (lower.includes("remote")) return "Remote";
+  if (lower.includes("full")) return "Full-time";
+  if (lower.includes("part")) return "Part-time";
+  if (lower.includes("contract")) return "Contract";
+  if (lower.includes("intern")) return "Internship";
+  return val;
+}
+
+function inferExperienceLevel(title = "", description = "", explicitLevel = "") {
+  const explicit = String(explicitLevel || "").trim();
+  if (explicit && explicit.toLowerCase() !== "any") return explicit;
+
+  const combined = `${title} ${description}`.toLowerCase();
+  if (/\b(intern|internship|trainee|graduate|fresher|entry[\s-]level)\b/.test(combined)) {
+    return "Entry / Intern";
+  }
+  if (/\b(vp|vice president|director|head of|chief)\b/.test(combined)) {
+    return "Director / Executive";
+  }
+  if (/\b(principal|staff|architect|distinguished)\b/.test(combined)) {
+    return "Principal / Staff (7+ yrs)";
+  }
+  if (/\b(senior|sr\.?|lead|manager)\b/.test(combined)) {
+    return "Senior (5+ yrs)";
+  }
+  const yearsMatch = combined.match(/(\d+)\s*\+?\s*(?:-\s*(\d+)\s*)?years?(?:\s+of)?\s+experience/);
+  if (yearsMatch) {
+    const min = Number(yearsMatch[1]);
+    if (min >= 7) return "Senior (7+ yrs)";
+    if (min >= 5) return "Senior (5+ yrs)";
+    if (min >= 2) return `${min}-${yearsMatch[2] || min + 2} years`;
+    return "0-2 years";
+  }
+  return "2-5 years";
+}
+
+function getCurrencySymbol(currency, country = "") {
+  if (currency) return currency;
+  const c = String(country || "").toUpperCase();
+  if (c === "US" || c === "USA") return "$";
+  if (c === "GB" || c === "UK") return "£";
+  if (c === "IN" || c === "INDIA") return "₹";
+  if (["DE", "FR", "NL", "ES", "IT", "IE", "EU"].includes(c)) return "€";
+  return "$";
+}
+
+function deduplicateJobs(jobs) {
+  const seen = new Set();
+  return jobs.filter((job) => {
+    const key = [
+      String(job.company || "").toLowerCase().trim(),
+      String(job.title || "").toLowerCase().replace(/\s+/g, " ").trim(),
+      String(job.location || "").toLowerCase().trim(),
+    ].join("|");
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
 
 // Official company career boards that have verified engineering hubs in India & globally
 const OFFICIAL_COMPANY_BOARDS = [
@@ -113,22 +237,24 @@ async function fetchJSearchLiveJobs(searchQuery = "", locationQuery = "", compan
               : [];
 
             const results = items.map((item, idx) => {
-              const compName = item.employer_name || "Technology Company";
+              const compName = cleanJobText(item.employer_name || "Technology Company");
+              const title = cleanJobText(item.job_title || "Software Engineer");
               const loc = [item.job_city, item.job_state, item.job_country].filter(Boolean).join(", ") || (item.job_is_remote ? "Remote, India" : "India");
-              const rawDesc = (item.job_description || "").replace(/<[^>]*>?/gm, " ").trim();
-              const skills = detectSkillsFromJob(item.job_title + " " + rawDesc, item.job_required_skills || []);
+              const rawDesc = cleanJobText(item.job_description || "");
+              const skills = detectSkillsFromJob(title + " " + rawDesc, item.job_required_skills || []);
+              const currency = getCurrencySymbol(item.job_salary_currency, item.job_country);
 
               return {
                 id: "live-js-" + (item.job_id || `js-${idx}`),
-                title: item.job_title,
+                title,
                 company: compName,
                 logo: item.employer_logo || `https://ui-avatars.com/api/?name=${encodeURIComponent(compName)}&background=0284c7&color=fff&bold=true`,
                 companyLogo: item.employer_logo || `https://ui-avatars.com/api/?name=${encodeURIComponent(compName)}&background=0284c7&color=fff&bold=true`,
                 location: loc,
-                type: item.job_is_remote ? "Remote" : (item.job_employment_type || "Full-time"),
-                experience: "2-5 years",
+                type: item.job_is_remote ? "Remote" : normalizeJobType(item.job_employment_type, loc, "Full-time"),
+                experience: inferExperienceLevel(title, rawDesc),
                 salary: item.job_min_salary && item.job_max_salary 
-                  ? `${item.job_salary_currency || "₹"} ${Number(item.job_min_salary).toLocaleString()} - ${Number(item.job_max_salary).toLocaleString()}`
+                  ? `${currency} ${Number(item.job_min_salary).toLocaleString()} - ${Number(item.job_max_salary).toLocaleString()}`
                   : "Competitive Market Rate",
                 postedDate: item.job_posted_at_datetime_utc 
                   ? new Date(item.job_posted_at_datetime_utc).toLocaleDateString() 
@@ -136,6 +262,7 @@ async function fetchJSearchLiveJobs(searchQuery = "", locationQuery = "", compan
                 skills,
                 applyUrl: item.job_apply_link || item.job_google_link,
                 description: rawDesc.slice(0, 320) + (rawDesc.length > 320 ? "..." : ""),
+                fullDescription: rawDesc,
                 responsibilities: item.job_highlights?.Qualifications?.slice(0, 3) || [
                   "Contribute to scalable architecture and software engineering cycles.",
                   "Collaborate with engineering squads to deliver high-availability services."
@@ -159,29 +286,38 @@ async function fetchJSearchLiveJobs(searchQuery = "", locationQuery = "", compan
 }
 
 /**
- * Extract clean skills from job text & tags
+ * Extract clean skills from job text & tags using exact word boundaries
  */
 function detectSkillsFromJob(text, existingTags = []) {
-  const combined = (text + " " + existingTags.join(" ")).toLowerCase();
+  const combined = `${text || ""} ${(existingTags || []).join(" ")}`;
   const found = [];
 
   KNOWN_SKILLS.forEach((skill) => {
-    const sLower = skill.toLowerCase();
-    if (combined.includes(sLower)) {
+    const escaped = skill.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const pattern = skill === "Go"
+      ? /\b(?:go\s+(?:developer|engineer|language|programming|backend|api|services)|golang)\b/i
+      : new RegExp(`(^|[^a-zA-Z0-9])${escaped}([^a-zA-Z0-9]|$)`, "i");
+    if (pattern.test(combined)) {
       found.push(skill);
     }
   });
 
-  // If few specific skills detected, retain original tags
+  // Filter out noisy non-skill tags if few specific tech skills detected
+  const IGNORED_TAGS = new Set(["other", "programming", "software", "tech", "full-time", "remote", "hybrid", "all"]);
   if (found.length < 2 && existingTags.length > 0) {
     existingTags.slice(0, 4).forEach((t) => {
-      if (typeof t === "string" && t.length > 2 && !found.includes(t)) {
-        found.push(t);
+      if (
+        typeof t === "string" &&
+        t.trim().length > 2 &&
+        !IGNORED_TAGS.has(t.trim().toLowerCase()) &&
+        !found.includes(t.trim())
+      ) {
+        found.push(t.trim());
       }
     });
   }
 
-  return found.length > 0 ? found : ["Software Engineering", "Problem Solving"];
+  return found.length > 0 ? found : ["Role-specific skills"];
 }
 
 /**
@@ -232,10 +368,10 @@ async function fetchAllLiveWebJobs() {
     boardResults.forEach(({ company: compName, slug, jobs }) => {
       if (Array.isArray(jobs)) {
         jobs.forEach((item, idx) => {
-          const loc = item.location?.name || "Global / Remote";
-          const rawTitle = item.title || "Software Engineer";
+          const loc = cleanJobText(item.location?.name || "Global / Remote");
+          const rawTitle = cleanJobText(item.title || "Software Engineer");
           const skills = detectSkillsFromJob(rawTitle + " " + loc);
-          const isRemote = loc.toLowerCase().includes("remote");
+          const jobType = normalizeJobType(null, loc, loc.toLowerCase().includes("remote") ? "Remote" : "Full-time");
 
           liveList.push({
             id: `live-gh-${slug}-${item.id || idx}`,
@@ -244,8 +380,8 @@ async function fetchAllLiveWebJobs() {
             logo: `https://ui-avatars.com/api/?name=${encodeURIComponent(compName)}&background=4f46e5&color=fff&bold=true`,
             companyLogo: `https://ui-avatars.com/api/?name=${encodeURIComponent(compName)}&background=4f46e5&color=fff&bold=true`,
             location: loc,
-            type: isRemote ? "Remote" : "Full-time",
-            experience: "2-5 years",
+            type: jobType,
+            experience: inferExperienceLevel(rawTitle),
             salary: "Competitive Market Rate",
             postedDate: item.updated_at ? new Date(item.updated_at).toLocaleDateString() : "Recently posted",
             skills,
@@ -264,19 +400,21 @@ async function fetchAllLiveWebJobs() {
     // 3. Process Arbeitnow real live postings
     if (arbeitData?.data && Array.isArray(arbeitData.data)) {
       arbeitData.data.forEach((item, idx) => {
-        const rawDesc = (item.description || "").replace(/<[^>]*>?/gm, " ").trim();
-        const skills = detectSkillsFromJob(item.title + " " + rawDesc, item.tags || []);
-        const compName = item.company_name || "Technology Company";
+        const title = cleanJobText(item.title || "Software Engineer");
+        const rawDesc = cleanJobText(item.description || "");
+        const skills = detectSkillsFromJob(title + " " + rawDesc, item.tags || []);
+        const compName = cleanJobText(item.company_name || "Technology Company");
+        const loc = item.location ? (item.remote ? `${cleanJobText(item.location)} (Remote)` : cleanJobText(item.location)) : "Remote";
 
         liveList.push({
           id: "live-a-" + (item.slug || `arbeit-${idx}`),
-          title: item.title || "Software Engineer",
+          title,
           company: compName,
           logo: `https://ui-avatars.com/api/?name=${encodeURIComponent(compName)}&background=6366f1&color=fff&bold=true`,
           companyLogo: `https://ui-avatars.com/api/?name=${encodeURIComponent(compName)}&background=6366f1&color=fff&bold=true`,
-          location: item.location ? (item.remote ? `${item.location} (Remote)` : item.location) : "Remote",
-          type: item.remote ? "Remote" : "Full-time",
-          experience: "2-5 years",
+          location: loc,
+          type: item.remote ? "Remote" : normalizeJobType(null, loc, "Full-time"),
+          experience: inferExperienceLevel(title, rawDesc),
           salary: "Competitive Market Rate",
           postedDate: item.created_at
             ? new Date(item.created_at * 1000).toLocaleDateString()
@@ -284,6 +422,7 @@ async function fetchAllLiveWebJobs() {
           skills,
           applyUrl: item.url,
           description: rawDesc.slice(0, 320) + (rawDesc.length > 320 ? "..." : ""),
+          fullDescription: rawDesc,
           responsibilities: [
             "Contribute to scalable architecture and production deployment cycles.",
             "Write clean, testable, and maintainable code adhering to industry standards.",
@@ -297,10 +436,12 @@ async function fetchAllLiveWebJobs() {
     // 4. Process Jobicy real live postings
     if (jobicyData?.jobs && Array.isArray(jobicyData.jobs)) {
       jobicyData.jobs.forEach((item, idx) => {
-        const rawDesc = (item.jobDescription || item.jobExcerpt || "").replace(/<[^>]*>?/gm, " ").trim();
+        const title = cleanJobText(item.jobTitle || "Software Developer");
+        const rawDesc = cleanJobText(item.jobDescription || item.jobExcerpt || "");
         const rawTags = Array.isArray(item.jobIndustry) ? item.jobIndustry.flat() : [];
-        const skills = detectSkillsFromJob(item.jobTitle + " " + rawDesc, rawTags);
-        const compName = item.companyName || "Tech Organization";
+        const skills = detectSkillsFromJob(title + " " + rawDesc, rawTags);
+        const compName = cleanJobText(item.companyName || "Tech Organization");
+        const loc = cleanJobText(item.jobGeo || "Remote, Global");
 
         let salaryStr = "Competitive Market Rate";
         if (item.salaryMin && item.salaryMax) {
@@ -309,7 +450,7 @@ async function fetchAllLiveWebJobs() {
 
         liveList.push({
           id: "live-j-" + (item.id || `jobicy-${idx}`),
-          title: item.jobTitle || "Software Developer",
+          title,
           company: compName,
           logo:
             item.companyLogo ||
@@ -317,9 +458,9 @@ async function fetchAllLiveWebJobs() {
           companyLogo:
             item.companyLogo ||
             `https://ui-avatars.com/api/?name=${encodeURIComponent(compName)}&background=06b6d4&color=fff&bold=true`,
-          location: item.jobGeo || "Remote, Global",
-          type: item.jobType || "Remote",
-          experience: item.jobLevel || "Mid - Senior",
+          location: loc,
+          type: normalizeJobType(item.jobType, loc, "Remote"),
+          experience: inferExperienceLevel(title, rawDesc, item.jobLevel),
           salary: salaryStr,
           postedDate: item.pubDate
             ? new Date(item.pubDate).toLocaleDateString()
@@ -327,6 +468,7 @@ async function fetchAllLiveWebJobs() {
           skills,
           applyUrl: item.url,
           description: rawDesc.slice(0, 320) + (rawDesc.length > 320 ? "..." : ""),
+          fullDescription: rawDesc,
           responsibilities: [
             "Design and ship high-impact features with end-to-end reliability.",
             "Review pull requests and participate in architectural brainstorming.",
@@ -340,13 +482,15 @@ async function fetchAllLiveWebJobs() {
     // 5. Process Remotive real live postings
     if (remotiveData?.jobs && Array.isArray(remotiveData.jobs)) {
       remotiveData.jobs.slice(0, 60).forEach((item, idx) => {
-        const rawDesc = (item.description || "").replace(/<[^>]*>?/gm, " ").trim();
-        const skills = detectSkillsFromJob(item.title + " " + rawDesc, item.tags || []);
-        const compName = item.company_name || "Technology Company";
+        const title = cleanJobText(item.title || "Full Stack Developer");
+        const rawDesc = cleanJobText(item.description || "");
+        const skills = detectSkillsFromJob(title + " " + rawDesc, item.tags || []);
+        const compName = cleanJobText(item.company_name || "Technology Company");
+        const loc = cleanJobText(item.candidate_required_location || "Remote");
 
         liveList.push({
           id: "live-r-" + (item.id || `remotive-${idx}`),
-          title: item.title || "Full Stack Developer",
+          title,
           company: compName,
           logo:
             item.company_logo ||
@@ -354,9 +498,9 @@ async function fetchAllLiveWebJobs() {
           companyLogo:
             item.company_logo ||
             `https://ui-avatars.com/api/?name=${encodeURIComponent(compName)}&background=8b5cf6&color=fff&bold=true`,
-          location: item.candidate_required_location || "Remote",
-          type: item.job_type || "Remote",
-          experience: "2-5 years",
+          location: loc,
+          type: normalizeJobType(item.job_type, loc, "Remote"),
+          experience: inferExperienceLevel(title, rawDesc),
           salary: item.salary || "Competitive Market Rate",
           postedDate: item.publication_date
             ? new Date(item.publication_date).toLocaleDateString()
@@ -364,6 +508,7 @@ async function fetchAllLiveWebJobs() {
           skills,
           applyUrl: item.url,
           description: rawDesc.slice(0, 320) + (rawDesc.length > 320 ? "..." : ""),
+          fullDescription: rawDesc,
           responsibilities: [
             "Participate in product architecture, system design, and implementation.",
             "Maintain high test coverage and enforce code quality best practices.",
@@ -377,9 +522,11 @@ async function fetchAllLiveWebJobs() {
     if (Array.isArray(remoteokData)) {
       remoteokData.forEach((item, idx) => {
         if (!item || !item.position || !item.company) return;
-        const rawDesc = (item.description || "").replace(/<[^>]*>?/gm, " ").trim();
-        const skills = detectSkillsFromJob(item.position + " " + rawDesc, item.tags || []);
-        const compName = item.company.trim();
+        const title = cleanJobText(item.position);
+        const rawDesc = cleanJobText(item.description || "");
+        const skills = detectSkillsFromJob(title + " " + rawDesc, item.tags || []);
+        const compName = cleanJobText(item.company.trim());
+        const loc = item.location && item.location.trim() ? cleanJobText(item.location.trim()) : "Remote, Worldwide";
 
         let salaryStr = "Competitive Market Rate";
         if (item.salary_min && item.salary_max) {
@@ -388,7 +535,7 @@ async function fetchAllLiveWebJobs() {
 
         liveList.push({
           id: "live-rok-" + (item.id || `remoteok-${idx}`),
-          title: item.position,
+          title,
           company: compName,
           logo:
             item.company_logo ||
@@ -398,14 +545,15 @@ async function fetchAllLiveWebJobs() {
             item.company_logo ||
             item.logo ||
             `https://ui-avatars.com/api/?name=${encodeURIComponent(compName)}&background=10b981&color=fff&bold=true`,
-          location: item.location && item.location.trim() ? item.location.trim() : "Remote, Worldwide",
+          location: loc,
           type: "Remote",
-          experience: "2-5 years",
+          experience: inferExperienceLevel(title, rawDesc),
           salary: salaryStr,
           postedDate: item.date ? new Date(item.date).toLocaleDateString() : "Recently posted",
           skills,
           applyUrl: item.apply_url || item.url,
           description: rawDesc.slice(0, 320) + (rawDesc.length > 320 ? "..." : ""),
+          fullDescription: rawDesc,
           responsibilities: [
             "Contribute to core product features and engineering deliverables.",
             "Collaborate remotely with distributed teams across modern cloud stacks.",
@@ -416,9 +564,9 @@ async function fetchAllLiveWebJobs() {
     }
 
     if (liveList.length > 0) {
-      cachedLiveJobs = liveList;
+      cachedLiveJobs = deduplicateJobs(liveList);
       cacheTimestamp = now;
-      return liveList;
+      return cachedLiveJobs;
     }
   } catch (err) {
     console.warn("[jobSearchService] Live web fetch warning:", err.message);
@@ -451,6 +599,7 @@ async function searchLiveJobs(options = {}) {
     try {
       const jsearchJobs = await fetchJSearchLiveJobs(search, location, company);
       if (Array.isArray(jsearchJobs) && jsearchJobs.length > 0) {
+        jsearchJobs.forEach((job) => jsearchJobCache.set(job.id, job));
         results = [...jsearchJobs, ...results];
       }
     } catch (e) {
@@ -470,9 +619,10 @@ async function searchLiveJobs(options = {}) {
   if (location && location !== "All" && location.trim()) {
     const locQuery = location.trim().toLowerCase();
     results = results.filter((j) => {
-      const jLoc = (j.location || "").toLowerCase();
+      const jLoc = String(j.location || "").toLowerCase();
+      const jType = normalizeJobType(j.type, "").toLowerCase();
       if (jLoc.includes(locQuery)) return true;
-      if (locQuery === "remote" && (j.type || "").toLowerCase().includes("remote")) return true;
+      if (locQuery === "remote" && jType.includes("remote")) return true;
       return false;
     });
   }
@@ -492,10 +642,10 @@ async function searchLiveJobs(options = {}) {
 
   // 5. Filter by Employment Type (Full-time / Remote / Hybrid)
   if (type && type !== "All") {
-    const t = type.toLowerCase();
+    const t = String(type).toLowerCase();
     results = results.filter((j) => {
-      const jType = (j.type || "").toLowerCase();
-      const jLoc = (j.location || "").toLowerCase();
+      const jType = normalizeJobType(j.type, "").toLowerCase();
+      const jLoc = String(j.location || "").toLowerCase();
       if (jType.includes(t)) return true;
       if (t === "remote" && jLoc.includes("remote")) return true;
       return false;
@@ -504,10 +654,17 @@ async function searchLiveJobs(options = {}) {
 
   // 6. Filter by Experience level
   if (experience && experience !== "All") {
-    const exp = experience.toLowerCase();
-    results = results.filter((j) =>
-      (j.experience || "").toLowerCase().includes(exp)
-    );
+    const exp = String(experience).trim().toLowerCase();
+    results = results.filter((j) => {
+      const jExp = String(j.experience || "").toLowerCase();
+      if (exp === "5+" || exp === "5" || exp === "senior") {
+        return jExp.includes("senior") || jExp.includes("director") || jExp.includes("principal") || jExp.includes("staff") || jExp.includes("5+") || jExp.includes("7+");
+      }
+      if (exp === "entry") {
+        return jExp.includes("entry") || jExp.includes("intern") || jExp.includes("0-2");
+      }
+      return jExp.includes(exp);
+    });
   }
 
   // 7. If candidate resume skills exist, rank the matching real jobs by skill overlap
@@ -532,7 +689,7 @@ async function searchLiveJobs(options = {}) {
  */
 async function getLiveJobById(id) {
   const allLiveJobs = await fetchAllLiveWebJobs();
-  const job = allLiveJobs.find((j) => j.id === id);
+  const job = allLiveJobs.find((j) => j.id === id) || jsearchJobCache.get(id);
   if (!job) return null;
   return attachLivePlatformLinks(job);
 }

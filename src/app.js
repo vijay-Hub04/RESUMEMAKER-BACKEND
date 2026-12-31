@@ -21,7 +21,13 @@ if (mongoose.connection.readyState === 0) {
 
 // 4. Health & Status check endpoint
 app.get("/health", (req, res) => {
-  const dbStatus = mongoose.connection.readyState === 1 ? "connected" : "connecting";
+  const readyStates = {
+    0: "disconnected",
+    1: "connected",
+    2: "connecting",
+    3: "disconnecting",
+  };
+  const dbStatus = readyStates[mongoose.connection.readyState] || "unknown";
   res.json({
     status: "ok",
     service: "CareerAI Backend API",

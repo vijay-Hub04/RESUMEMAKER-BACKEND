@@ -154,9 +154,10 @@ function calculateATSScore(text, numPages = 1, fileSize = 0) {
     return regex.test(text);
   });
 
-  // Detect metrics (e.g. 30%, $50K, 2x, 100k users, improved by 25%)
+  // Detect metrics (e.g. 30%, $50K, 2x, 100k users, improved by 25%) and deduplicate
   const metricsMatches = text.match(/\b\d+(\.\d+)?\s*%|\$\s*\d+[\.,]?\d*[kKmMbB]?|\b\d+x\b|\b\d+\s*\+?\s*(users|clients|customers|requests|transactions|downloads|stars|views|queries|nodes)/gi) || [];
-  const uniqueMetricsCount = metricsMatches.length;
+  const uniqueMetrics = new Set(metricsMatches.map((m) => m.toLowerCase().replace(/\s+/g, ' ').trim()));
+  const uniqueMetricsCount = uniqueMetrics.size;
 
   // ==========================================
   // SCORING PILLARS (0 - 100 Total)
@@ -224,9 +225,6 @@ function calculateATSScore(text, numPages = 1, fileSize = 0) {
   else status = 'Needs Improvement';
 
   // Formatting Checklist Items
-  const formattingScore = Math.min(100, Math.round((formattingPoints / 20) * 100));
-  const formattingStatus = formattingScore >= 80 ? 'Optimal' : formattingScore >= 60 ? 'Acceptable' : 'Requires Review';
-
   const formattingItems = [
     {
       name: 'Standard Section Headings',
@@ -264,6 +262,12 @@ function calculateATSScore(text, numPages = 1, fileSize = 0) {
         : 'No LinkedIn or GitHub profile URLs recognized in contact section.',
     },
   ];
+
+  // Calculate formatting score honestly from actual checklist pass ratio
+  const passedFormattingCount = formattingItems.filter((item) => item.passed).length;
+  const formattingScore = Math.round((passedFormattingCount / formattingItems.length) * 100);
+  const formattingStatus =
+    formattingScore >= 80 ? 'Optimal' : formattingScore >= 60 ? 'Acceptable' : 'Requires Review';
 
   // Strengths
   const strengths = [];

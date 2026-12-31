@@ -9,6 +9,17 @@
  * @param {Object} job - Job object { title, skills, description }
  * @returns {Object} Match analysis { matchScore, matchLevel, matchingSkills, missingSkills, matchSummary }
  */
+function escapeRegex(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function hasExactSkill(text, skill) {
+  if (!text || !skill) return false;
+  const escaped = escapeRegex(skill.trim());
+  const regex = new RegExp(`(^|[^a-zA-Z0-9])${escaped}([^a-zA-Z0-9]|$)`, "i");
+  return regex.test(text);
+}
+
 function calculateJobMatch(resume, job) {
   if (!job) {
     return {
@@ -47,10 +58,8 @@ function calculateJobMatch(resume, job) {
 
   jobSkills.forEach((skill) => {
     const sLower = skill.toLowerCase();
-    const inSkillsList = candidateSkills.some(
-      (cs) => cs === sLower || cs.includes(sLower) || sLower.includes(cs)
-    );
-    const inResumeText = resumeText.includes(sLower);
+    const inSkillsList = candidateSkills.some((cs) => cs === sLower);
+    const inResumeText = hasExactSkill(resumeText, skill);
 
     if (inSkillsList || inResumeText) {
       matchingSkills.push(skill);

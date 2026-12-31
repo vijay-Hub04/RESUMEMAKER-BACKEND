@@ -58,7 +58,13 @@ async function extractTextFromBuffer(buffer, mimeType = "application/pdf") {
     }
   }
 
-  // 3. Fallback extraction (clean ASCII strings from buffer)
+  // 3. Fallback: Only read plain text if it doesn't look like corrupted PDF/binary garbage
+  const isBinaryPdf = mimeType.includes("pdf") || buffer.slice(0, 4).toString() === "%PDF";
+  const isBinaryDoc = mimeType.includes("wordprocessingml") || mimeType.includes("docx") || buffer.slice(0, 2).toString() === "PK";
+  if (isBinaryPdf || isBinaryDoc) {
+    return { text: "", numPages: 1, method: "unreadable" };
+  }
+
   const rawString = buffer.toString("utf8");
   const cleanedText = rawString
     .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]/g, " ")

@@ -83,9 +83,32 @@ const getAllJobs = async (req, res) => {
       hasApplied: appliedJobIds.includes(job.id),
     }));
 
+    // 6. Optional server-side pagination (keeps payloads tiny & fast when page/limit provided)
+    const rawPage = req.query.page;
+    const rawLimit = req.query.limit;
+    const total = finalJobs.length;
+
+    let paginatedJobs = finalJobs;
+    let pagination = null;
+    if (rawPage !== undefined || rawLimit !== undefined) {
+      const limit = Math.min(100, Math.max(1, parseInt(rawLimit, 10) || 20));
+      const totalPages = Math.max(1, Math.ceil(total / limit));
+      const page = Math.min(totalPages, Math.max(1, parseInt(rawPage, 10) || 1));
+      const start = (page - 1) * limit;
+      paginatedJobs = finalJobs.slice(start, start + limit).map(({ fullDescription, ...summary }) => summary);
+      pagination = {
+        page,
+        limit,
+        total,
+        totalPages,
+        hasMore: page < totalPages,
+      };
+    }
+
     return res.status(200).json({
       success: true,
-      count: finalJobs.length,
+      count: total,
+      pagination,
       candidateResume: resume
         ? {
             id: resume._id,
@@ -94,7 +117,7 @@ const getAllJobs = async (req, res) => {
             detectedSkillsCount: candidateSkills.length,
           }
         : null,
-      data: finalJobs,
+      data: paginatedJobs,
     });
   } catch (error) {
     console.error("Error fetching live jobs:", error);
@@ -234,7 +257,7 @@ const applyToJob = async (req, res) => {
         matchScore: match.matchScore || null,
         status: "applied",
         applyUrl: job.applyUrl || job.linkedinSearchUrl,
-        notes: req.body.notes || "",
+        notes: req.body?.notes || "",
       },
       { upsert: true, new: true }
     );

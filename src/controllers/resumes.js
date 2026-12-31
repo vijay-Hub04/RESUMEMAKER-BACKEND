@@ -21,7 +21,11 @@ const upload = multer({
 
     const hasValidExt = file.originalname.match(/\.(pdf|doc|docx)$/i);
 
-    if (allowedMimeTypes.includes(file.mimetype) || hasValidExt) {
+    // Check extension AND valid MIME type (or accept octet-stream only with valid ext)
+    const isOctet = file.mimetype === "application/octet-stream";
+    if (allowedMimeTypes.includes(file.mimetype) && hasValidExt) {
+      cb(null, true);
+    } else if (isOctet && hasValidExt) {
       cb(null, true);
     } else {
       cb(new Error("Invalid file format. Only PDF, DOC, and DOCX files are allowed."));
@@ -40,7 +44,7 @@ const postresume = async (req, res) => {
     }
 
     // Extract userId from authenticated token (req.user) or request body
-    const userId = req.user?.userId || req.body.userId || null;
+    const userId = req.user?.userId || req.body?.userId || null;
     let resume = null;
 
     if (userId) {
@@ -148,6 +152,13 @@ const getAllResumes = async (req, res) => {
 
 const getResumeById = async (req, res) => {
   try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid resume ID format.",
+      });
+    }
+
     const resume = await Resume.findById(req.params.id);
 
     if (!resume) {
@@ -173,6 +184,13 @@ const getResumeById = async (req, res) => {
 
 const downloadResume = async (req, res) => {
   try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid resume ID format.",
+      });
+    }
+
     const resume = await Resume.findById(req.params.id).select("+fileBuffer");
 
     if (!resume || !resume.fileBuffer) {
@@ -188,7 +206,7 @@ const downloadResume = async (req, res) => {
       "Content-Disposition",
       `inline; filename="${encodeURIComponent(resume.originalName)}"`
     );
-    res.setHeader("Content-Length", resume.fileSize);
+    res.setHeader("Content-Length", resume.fileBuffer.length);
 
     return res.send(resume.fileBuffer);
   } catch (error) {
@@ -204,6 +222,13 @@ const downloadResume = async (req, res) => {
 
 const deleteResume = async (req, res) => {
   try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid resume ID format.",
+      });
+    }
+
     const resume = await Resume.findByIdAndDelete(req.params.id);
 
     if (!resume) {
@@ -283,7 +308,7 @@ const getMyResume = async (req, res) => {
  */
 const analyzeResumeATS = async (req, res) => {
   try {
-    const rawId = req.params.id || req.body.id || req.body.resumeId;
+    const rawId = req.params?.id || req.body?.id || req.body?.resumeId;
     let resume = null;
 
     // 1. Look up by ObjectId if a valid ID was specified

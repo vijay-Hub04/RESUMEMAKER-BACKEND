@@ -81,7 +81,7 @@ const sanitizeAuthError = (error, defaultMsg = "An unexpected error occurred. Pl
 
 const registerUser = async (req, res) => {
   try {
-    const { name, email, password } = req.body;
+    const { name, email, password } = req.body || {};
 
     // Check DB readiness to fail-fast cleanly instead of buffering for 10 seconds
     if (mongoose.connection.readyState !== 1) {
@@ -156,7 +156,7 @@ const registerUser = async (req, res) => {
 
     // 8. Link guest resume if resumeId is provided or an unassigned resume exists
     let userResume = null;
-    const candidateResumeId = req.body.resumeId;
+    const candidateResumeId = req.body?.resumeId;
     if (candidateResumeId && mongoose.isValidObjectId(candidateResumeId)) {
       userResume = await Resume.findOne({ _id: candidateResumeId, userId: null });
       if (userResume) {
@@ -215,7 +215,7 @@ const registerUser = async (req, res) => {
 
 const loginUser = async (req, res) => {
   try {
-    const { email, password, resumeId } = req.body;
+    const { email, password, resumeId } = req.body || {};
 
     // Check DB readiness to fail-fast cleanly instead of buffering for 10 seconds
     if (mongoose.connection.readyState !== 1) {
@@ -387,7 +387,7 @@ const updateProfile = async (req, res) => {
       });
     }
 
-    const { name, title, location } = req.body;
+    const { name, title, location } = req.body || {};
     const user = await User.findById(userId);
     if (!user) {
       return res.status(404).json({
